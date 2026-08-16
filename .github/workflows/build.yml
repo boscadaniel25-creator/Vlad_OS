@@ -1,0 +1,324 @@
+name: Build macOS-themed Ubuntu GNOME ISO
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      UBUNTU_CODENAME: jammy
+      ISO_NAME: macos-ubuntu-gnome-${{ github.run_number }}.iso
+      ISO_LABEL: MACOS-UBUNTU-GNOME
+
+      DEFAULT_USER: builder
+      DEFAULT_USER_UID: 1000
+      DEFAULT_USER_GID: 1000
+
+      HOSTNAME_NAME: Vlad_OS
+
+      WHITE_SUR_GTK_REPO: "https://github.com/vinceliuice/WhiteSur-gtk-theme"
+      WHITE_SUR_ICON_REPO: "https://github.com/vinceliuice/WhiteSur-icon-theme"
+      MCMOJAVE_CURSOR_REPO: "https://github.com/vinceliuice/McMojave-cursors"
+
+      WALLPAPER_URL: "https://cdn.pixabay.com/photo/2020/06/08/14/46/macos-5280979_1280.jpg"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            debootstrap live-build squashfs-tools xorriso genisoimage \
+            grub-pc-bin grub-efi-amd64-bin mtools syslinux-utils \
+            qemu-utils dosfstools \
+            git curl wget ca-certificates gnupg2 \
+            xz-utils file \
+            python3
+
+      - name: Build ISO (live-build + chroot)
+        run: |
+          set -euxo pipefail
+
+          WORKDIR="${RUNNER_TEMP}/macos-iso"
+          LB_DIR="${WORKDIR}/live-build"
+          ROOTFS="${WORKDIR}/rootfs"
+          ISO_OUT="${WORKDIR}/out"
+          mkdir -p "$WORKDIR" "$LB_DIR" "$ROOTFS" "$ISO_OUT"
+
+          rm -rf "$LB_DIR" "$ROOTFS" "$ISO_OUT"
+          mkdir -p "$LB_DIR" "$ROOTFS" "$ISO_OUT"
+
+          cd "$LB_DIR"
+          lb config \
+            --architectures amd64 \
+            --distribution "${UBUNTU_CODENAME}" \
+            --binary-images iso-hybrid \
+            --bootappend-live "boot=live components quiet splash" \
+            --debian-installer false \
+            --archive-areas "main contrib non-free" \
+            --apt-recommends false
+
+          mkdir -p config hooks binary custom
+
+          # Ubuntu GNOME + utilities
+          mkdir -p config/includes.chroot
+          cat > config/includes.chroot/ubuntu-desktop.list <<'EOF'
+          ubuntu-minimal
+          linux-image-generic
+          casper
+          discover
+          gnome-session gnome-shell gnome-terminal gnome-tweaks gnome-shell-extensions
+          ubuntu-gnome-desktop
+          network-manager
+          pulseaudio
+          dbus-x11
+          xdg-user-dirs
+          unzip zip
+          sudo
+          curl wget git neofetch
+          wget ca-certificates
+          fonts-noto-core fonts-noto-color-emoji
+          gvfs gvfs-backends
+          policykit-1-gnome
+          laptop-detect
+          EOF
+
+          # Theme deps
+          cat > config/includes.chroot/theme-deps.list <<'EOF'
+          sassc
+          libglib2.0-dev
+          libxml2-utils
+          gtk2-engines-murrine
+          imagemagick
+          x11-xserver-utils
+          dconf-cli
+          desktop-file-utils
+          gsettings-desktop-schemas
+          EOF
+
+          # Hook: create user
+          mkdir -p hooks
+          cat > hooks/00-create-user.chroot <<'EOF'
+          #!/bin/bash
+          set -euxo pipefail
+
+          USERNAME="${DEFAULT_USER:-builder}"
+          UID="${DEFAULT_USER_UID:-1000}"
+          GID="${DEFAULT_USER_GID:-1000}"
+
+          if ! id "$USERNAME" >/dev/null 2>&1; then
+            groupadd -g "$GID" "$USERNAME" || true
+            useradd -m -u "$UID" -g "$GID" -s /bin/bash "$USERNAME" || true
+            echo "$USERNAME ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/90-$USERNAME"
+            chmod 0440 "/etc/sudoers.d/90-$USERNAME" || true
+          fi
+
+          apt-get update || true
+          EOF
+          chmod +x hooks/00-create-user.chroot
+
+          # Hook: hostname + /etc/os-release name + prompt/neofetch behavior + macOS theme work
+          cat > hooks/10-macos-themes.chroot <<'EOF'
+          #!/bin/bash
+          set -euxo pipefail
+
+          export DEBIAN_FRONTEND=noninteractive
+
+          USERNAME="${DEFAULT_USER:-builder}"
+          USER_HOME="/home/$USERNAME"
+
+          HOSTNAME_NAME="${HOSTNAME_NAME:-Vlad_OS}"
+          OS_NAME="${HOSTNAME_NAME:-Vlad_OS}"
+
+          # Basic tools
+          apt-get update
+          apt-get install -y --no-install-recommends wget ca-certificates git curl dconf-cli unzip
+
+          # 1) Hostname
+          echo "$HOSTNAME_NAME" > /etc/hostname
+          if [ -f /etc/hosts ]; then
+            # Ensure 127.0.1.1 maps to our hostname
+            sed -i "s/^127\\.0\\.1\\.1\\s\\+.*/127.0.1.1\\t$HOSTNAME_NAME/" /etc/hosts || true
+            if ! grep -qE "^127\\.0\\.1\\.1\\s+$HOSTNAME_NAME\\b" /etc/hosts; then
+              echo -e "127.0.1.1\t$HOSTNAME_NAME" >> /etc/hosts
+            fi
+          fi
+
+          # Ensure hostnamectl works even in minimal rootfs
+          if command -v hostnamectl >/dev/null 2>&1; then
+            hostnamectl set-hostname "$HOSTNAME_NAME" || true
+          fi
+
+          # 2) /etc/os-release edit so name shown by neofetch/system settings/OS metadata shows Vlad_OS
+          # Keep ID/ID_LIKE/VERSION fields intact; only change PRETTY_NAME and NAME.
+          if [ -f /etc/os-release ]; then
+            sed -i "s/^NAME=.*/NAME=\"$OS_NAME\"/; s/^PRETTY_NAME=.*/PRETTY_NAME=\"$OS_NAME\"/" /etc/os-release || true
+          else
+            cat > /etc/os-release <<EOL
+          NAME="$OS_NAME"
+          PRETTY_NAME="$OS_NAME"
+          VERSION="Ubuntu"
+          ID=ubuntu
+          ID_LIKE=debian
+          EOL
+          fi
+
+          # 3) Terminal prompt shows OS name as part of PS1 for default user
+          if [ -d "$USER_HOME" ]; then
+            # bash: common place
+            cat > "$USER_HOME/.bashrc" <<EOL
+          # ~/.bashrc: executed by bash(1) for non-login shells.
+          export OS_NAME="$OS_NAME"
+          PS1="\\u@\\h [\\$OS_NAME]$ \\W\\$ "
+          EOL
+            chown -R "$USERNAME:$USERNAME" "$USER_HOME" || true
+          fi
+
+          # 4) Neofetch: make it reliably show OS name by pointing OS detection to /etc/os-release.
+          # Neofetch reads /etc/os-release; changing PRETTY_NAME/NAME is sufficient.
+          # Add a per-user config that uses OS name and doesn’t require manual toggles.
+          if [ -d "$USER_HOME" ]; then
+            mkdir -p "$USER_HOME/.config/neofetch"
+            cat > "$USER_HOME/.config/neofetch/config.conf" <<EOL
+          # Generated during ISO build
+          colors=0
+          print_info="OS"
+          distro_shorthand="on"
+          EOL
+            chown -R "$USERNAME:$USERNAME" "$USER_HOME/.config" || true
+          fi
+
+          # 5) Wallpapers (macOS-ish)
+          mkdir -p /usr/share/backgrounds/macos "$USER_HOME/Pictures"
+          wget -O /usr/share/backgrounds/macos/macos-wallpaper.jpg "${WALLPAPER_URL}" || true
+
+          # 6) Install theme tooling and build/apply themes
+          apt-get install -y --no-install-recommends \
+            sassc libglib2.0-dev gtk2-engines-murrine dconf-cli desktop-file-utils gsettings-desktop-schemas \
+            x11-xserver-utils libxml2-utils imagemagick
+
+          mkdir -p /usr/share/themes /usr/share/icons /usr/share/cursors /tmp
+
+          # GTK theme
+          rm -rf /tmp/WhiteSur-gtk-theme
+          git clone --depth 1 "${WHITE_SUR_GTK_REPO}" /tmp/WhiteSur-gtk-theme
+          if [ -f /tmp/WhiteSur-gtk-theme/install.sh ]; then
+            chmod +x /tmp/WhiteSur-gtk-theme/install.sh
+            /tmp/WhiteSur-gtk-theme/install.sh --all --nobackup --dest /usr/share/themes || /tmp/WhiteSur-gtk-theme/install.sh || true
+          fi
+          GTK_THEME_DARK="WhiteSur-Dark"
+          GTK_THEME_LIGHT="WhiteSur-Light"
+          GTK_THEME="$GTK_THEME_DARK"
+
+          # Icons
+          rm -rf /tmp/WhiteSur-icon-theme
+          git clone --depth 1 "${WHITE_SUR_ICON_REPO}" /tmp/WhiteSur-icon-theme
+          if [ -f /tmp/WhiteSur-icon-theme/install.sh ]; then
+            chmod +x /tmp/WhiteSur-icon-theme/install.sh
+            /tmp/WhiteSur-icon-theme/install.sh --all --dest /usr/share/icons || /tmp/WhiteSur-icon-theme/install.sh || true
+          else
+            cp -a /tmp/WhiteSur-icon-theme/* /usr/share/icons/ 2>/dev/null || true
+          fi
+          ICON_THEME="$(ls /usr/share/icons 2>/dev/null | grep -i "whitesur" | head -n1 || echo "WhiteSur-dark")"
+
+          # Cursor
+          rm -rf /tmp/McMojave-cursors
+          git clone --depth 1 "${MCMOJAVE_CURSOR_REPO}" /tmp/McMojave-cursors
+          if [ -f /tmp/McMojave-cursors/install.sh ]; then
+            chmod +x /tmp/McMojave-cursors/install.sh
+            /tmp/McMojave-cursors/install.sh --dest /usr/share/cursors || /tmp/McMojave-cursors/install.sh || true
+          fi
+          CURSOR_THEME="$(ls /usr/share/cursors 2>/dev/null | grep -i "mojave" | head -n1 || echo "McMojave-cursors")"
+
+          # Apply GNOME defaults + window controls + animations
+          if [ -d "$USER_HOME" ]; then
+            chown -R "$USERNAME:$USERNAME" "$USER_HOME" || true
+          fi
+
+          su - "$USERNAME" -c '
+            set -euxo pipefail
+            # Ensure dconf works for the user
+            mkdir -p "${HOME}/.config/dconf"
+
+            gsettings set org.gnome.desktop.interface gtk-theme "'"$GTK_THEME"'" || true
+            gsettings set org.gnome.desktop.interface icon-theme "'"$ICON_THEME"'" || true
+            gsettings set org.gnome.desktop.interface cursor-theme "'"$CURSOR_THEME"'" || true
+            gsettings set org.gnome.desktop.interface color-scheme "prefer-dark" || true
+            gsettings set org.gnome.desktop.interface enable-animations true || true
+
+            if [ -f /usr/share/backgrounds/macos/macos-wallpaper.jpg ]; then
+              gsettings set org.gnome.desktop.background picture-uri "file:///usr/share/backgrounds/macos/macos-wallpaper.jpg" || true
+              gsettings set org.gnome.desktop.background picture-uri-dark "file:///usr/share/backgrounds/macos/macos-wallpaper.jpg" || true
+            fi
+
+            # Window controls (best-effort)
+            gsettings set org.gnome.desktop.wm.preferences button-layout "close,minimize,maximize:" || true
+            # Dock-like behavior via dash-to-dock if present (best-effort)
+            gsettings set org.gnome.shell.extensions.dash-to-dock autohide false || true
+            gsettings set org.gnome.shell.extensions.dash-to-dock intellihide false || true
+            gsettings set org.gnome.shell.extensions.dash-to-dock dash-position "BOTTOM" || true
+          '
+
+          # Enable Dash-to-Dock (best-effort)
+          apt-get install -y --no-install-recommends unzip || true
+          mkdir -p /usr/share/gnome-shell/extensions
+
+          DASH_TO_DOCK_UUID="dash-to-dock@micxgx.gmail.com"
+          EXT_DIR="/usr/share/gnome-shell/extensions/${DASH_TO_DOCK_UUID}"
+
+          if [ ! -d "$EXT_DIR" ]; then
+            rm -rf /tmp/dash-to-dock-src
+            git clone --depth 1 https://github.com/micheleg/dash-to-dock /tmp/dash-to-dock-src || true
+            if [ -d /tmp/dash-to-dock-src" ] ; then :; fi
+            if [ -d /tmp/dash-to-dock-src ]; then
+              mkdir -p "$EXT_DIR"
+              cp -a /tmp/dash-to-dock-src/* "$EXT_DIR"/ || true
+            fi
+          fi
+
+          su - "$USERNAME" -c '
+            set -euxo pipefail
+            if [ -d "/usr/share/gnome-shell/extensions/dash-to-dock@micxgx.gmail.com" ]; then
+              CUR="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo "[]")"
+              if echo "$CUR" | grep -q "dash-to-dock@micxgx.gmail.com"; then
+                true
+              else
+                gsettings set org.gnome.shell enabled-extensions "[\"dash-to-dock@micxgx.gmail.com\"]" || true
+              fi
+            fi
+          '
+
+          chmod -R a+rX /usr/share/themes /usr/share/icons /usr/share/cursors || true
+          EOF
+          chmod +x hooks/10-macos-themes.chroot
+
+          mkdir -p config/hooks
+          cp hooks/00-create-user.chroot config/hooks/
+          cp hooks/10-macos-themes.chroot config/hooks/
+
+          export LB_DISABLE_AUTO_TASKS=1
+          lb build
+
+          OUT_ISO="$(find . -type f -maxdepth 3 -iname "*.iso" | head -n 1 || true)"
+          if [ -z "$OUT_ISO" ]; then
+            echo "ISO not found in build output."
+            exit 1
+          fi
+
+          cp -v "$OUT_ISO" "$ISO_OUT/$ISO_NAME"
+          echo "ISO created: $ISO_OUT/$ISO_NAME"
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ISO_NAME }}
+          path: ${{ runner.temp }}/macos-iso/out/${{ env.ISO_NAME }}
+          if-no-files-found: error
+          retention-days: 7
+          
