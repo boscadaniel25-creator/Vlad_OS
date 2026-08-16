@@ -1,8 +1,5 @@
 name: Build macOS-themed Ubuntu GNOME ISO
-
-on:
-  workflow_dispatch:
-
+on: [workflow_dispatch]
 jobs:
   build-iso:
     runs-on: ubuntu-latest
